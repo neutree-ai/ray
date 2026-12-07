@@ -214,6 +214,63 @@ def fake_pending_request(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "pow_2_router", [{"use_replica_queue_len_cache": True}], indirect=True
+)
+async def test_queue_len_cache_decremented_on_completion(pow_2_router):
+    """Completion frees a cached slot so the next request need not probe."""
+    replica = FakeRunningReplica("replica", max_ongoing_requests=1)
+    replica.set_queue_len_response(0)
+    pow_2_router.update_replicas([replica])
+    await pow_2_router._choose_replica_for_request(fake_pending_request())
+    pow_2_router.on_send_request(replica.replica_id)
+    assert pow_2_router.replica_queue_len_cache.get(replica.replica_id) == 1
+    probes_before = replica.num_get_queue_len_calls
+    pow_2_router.decrement_queue_len_cache(replica.replica_id)
+    assert pow_2_router.replica_queue_len_cache.get(replica.replica_id) == 0
+    await pow_2_router._choose_replica_for_request(fake_pending_request())
+    assert replica.num_get_queue_len_calls == probes_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pow_2_router", [{"use_replica_queue_len_cache": True}], indirect=True
+)
+async def test_queue_len_cache_completion_preserves_expiry_and_zero(pow_2_router):
+    """Completion never resurrects expired cache entries or makes load negative."""
+    replica = FakeRunningReplica("replica")
+    pow_2_router.replica_queue_len_cache.update(replica.replica_id, 0)
+    pow_2_router.decrement_queue_len_cache(replica.replica_id)
+    assert pow_2_router.replica_queue_len_cache.get(replica.replica_id) == 0
+    TIMER.advance(RAY_SERVE_QUEUE_LENGTH_CACHE_TIMEOUT_S + 1)
+    pow_2_router.decrement_queue_len_cache(replica.replica_id)
+    assert pow_2_router.replica_queue_len_cache.get(replica.replica_id) is None
+
+
+@pytest.mark.asyncio
+async def test_empty_candidate_round_allows_caller_cleanup(pow_2_router):
+    """Expose empty policy rounds so callers can reevaluate cancelled requests."""
+    replica = FakeRunningReplica("replica")
+    replica.set_queue_len_response(0)
+    pow_2_router.update_replicas([replica])
+    await async_wait_for_condition(
+        lambda: pow_2_router.replica_queue_len_cache.get(replica.replica_id) == 0
+    )
+
+    async def no_candidates(*args, **kwargs):
+        return [[]]
+
+    pow_2_router.choose_replicas = no_candidates
+    pending = fake_pending_request()
+    pending.routing_context.should_backoff = True
+    choosing = pow_2_router._choose_replicas_with_backoff(pending)
+    try:
+        assert await asyncio.wait_for(choosing.__anext__(), timeout=1) == []
+    finally:
+        await choosing.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "pow_2_router",
     [
         {"prefer_local_node": True, "prefer_local_az": True},
