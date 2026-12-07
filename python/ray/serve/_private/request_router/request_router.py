@@ -692,6 +692,22 @@ class RequestRouter(ABC):
             self._replica_queue_len_cache.update(replica_id, new_queue_len)
             self._update_router_queue_len_gauge(replica_id, new_queue_len)
 
+    def decrement_queue_len_cache(self, replica_id: ReplicaID):
+        """Decrement cached load when an accepted request finishes.
+
+        Rejected attempts must not call this: their queue-length feedback
+        already excludes the rejected request. Expired entries stay unknown.
+
+        Args:
+            replica_id: ID of the replica that handled the request.
+        """
+        if self._use_replica_queue_len_cache:
+            current = self._replica_queue_len_cache.get(replica_id)
+            if current is not None:
+                new_queue_len = max(0, current - 1)
+                self._replica_queue_len_cache.update(replica_id, new_queue_len)
+                self._update_router_queue_len_gauge(replica_id, new_queue_len)
+
     def update_replicas(self, replicas: List[RunningReplica]):
         """Update the set of available replicas to be considered for routing.
 
@@ -1002,6 +1018,10 @@ class RequestRouter(ABC):
                 for replicas in chosen_replicas:
                     if replicas:
                         yield replicas
+                if not any(chosen_replicas):
+                    # Let the caller clean up cancelled requests even when no
+                    # replica can be selected in this routing round.
+                    yield []
 
                 # We have a slight unintended behavior when enabled locality routing
                 # for both node and AZ. The intention is to try same node first,
