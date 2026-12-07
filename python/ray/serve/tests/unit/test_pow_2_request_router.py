@@ -270,6 +270,42 @@ async def test_empty_candidate_round_allows_caller_cleanup(pow_2_router):
 
 
 @pytest.mark.asyncio
+async def test_cancelled_request_cleans_up_empty_candidate_rounds(pow_2_router):
+    """A custom policy with no candidates must let cancelled requests drain."""
+    replica = FakeRunningReplica("replica")
+    replica.set_queue_len_response(0)
+    pow_2_router.update_replicas([replica])
+    await async_wait_for_condition(
+        lambda: pow_2_router.replica_queue_len_cache.get(replica.replica_id) == 0
+    )
+
+    async def no_candidates(*args, **kwargs):
+        return [[]]
+
+    pow_2_router.choose_replicas = no_candidates
+    pending = fake_pending_request()
+    pending.routing_context.should_backoff = True
+    choosing = asyncio.create_task(pow_2_router._choose_replica_for_request(pending))
+    try:
+        await async_wait_for_condition(
+            lambda: pow_2_router.num_pending_requests == 1
+            and pow_2_router.curr_num_routing_tasks > 0
+        )
+        choosing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await choosing
+        await async_wait_for_condition(
+            lambda: pow_2_router.num_pending_requests == 0
+            and pow_2_router.curr_num_routing_tasks == 0,
+            timeout=1,
+            retry_interval_ms=10,
+        )
+    finally:
+        choosing.cancel()
+        await asyncio.gather(choosing, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "pow_2_router",
     [
