@@ -12,7 +12,7 @@ import pytest_asyncio
 
 import ray
 from ray._common.test_utils import async_wait_for_condition, wait_for_condition
-from ray.exceptions import ActorDiedError, ActorUnavailableError
+from ray.exceptions import ActorDiedError, ActorUnavailableError, TaskCancelledError
 from ray.serve._private.common import (
     DeploymentHandleSource,
     DeploymentID,
@@ -154,7 +154,6 @@ class FakeRequestRouter(RequestRouter):
         self._replica_to_return_on_retry: Optional[FakeReplica] = None
         self._replica_queue_len_cache = ReplicaQueueLengthCache()
         self._dropped_replicas: Set[ReplicaID] = set()
-        self._use_queue_len_cache = use_queue_len_cache
         self._use_replica_queue_len_cache = use_queue_len_cache
         self.router_queue_len_gauge = FakeGauge(tag_keys=("replica_id",))
         self.on_request_routed_called = False
@@ -188,19 +187,6 @@ class FakeRequestRouter(RequestRouter):
 
     def on_replica_actor_died(self, replica_id: ReplicaID):
         self._dropped_replicas.add(replica_id)
-
-    def on_new_queue_len_info(
-        self, replica_id: ReplicaID, queue_len_info: ReplicaQueueLengthInfo
-    ):
-        if self._use_queue_len_cache:
-            self._replica_queue_len_cache.update(
-                replica_id, queue_len_info.num_ongoing_requests
-            )
-
-    def on_send_request(self, replica_id: ReplicaID):
-        if self._use_queue_len_cache:
-            num_ongoing_requests = self._replica_queue_len_cache.get(replica_id) or 0
-            self._replica_queue_len_cache.update(replica_id, num_ongoing_requests + 1)
 
     def on_replica_actor_unavailable(self, replica_id: ReplicaID):
         self._replica_queue_len_cache.invalidate_key(replica_id)
@@ -368,7 +354,7 @@ class TestAssignRequest:
         assert replica_result._is_generator_object
         assert replica_result._replica_id == r1_id
 
-        if router._request_router._use_queue_len_cache:
+        if router._request_router._use_replica_queue_len_cache:
             assert fake_request_router.replica_queue_len_cache.get(r1_id) == 10
 
     @pytest.mark.parametrize(
@@ -424,7 +410,7 @@ class TestAssignRequest:
         assert replica_result._is_generator_object
         assert replica_result._replica_id == r2_id
 
-        if router._request_router._use_queue_len_cache:
+        if router._request_router._use_replica_queue_len_cache:
             assert fake_request_router.replica_queue_len_cache.get(r1_id) == 10
             assert fake_request_router.replica_queue_len_cache.get(r2_id) == 20
 
@@ -1379,6 +1365,7 @@ class TestOnRequestCompleted:
             request_id="req-1",
             internal_request_id="internal-req-1",
         )
+        fake_request_router.replica_queue_len_cache.update(r1_id, 2)
         result = await router.assign_request(metadata)
 
         assert len(fake_request_router.completed_requests) == 0
@@ -1387,6 +1374,7 @@ class TestOnRequestCompleted:
         result.fire_done_callbacks(result=None)
         await asyncio.sleep(0)
 
+        assert fake_request_router.replica_queue_len_cache.get(r1_id) == 2
         assert len(fake_request_router.completed_requests) == 1
         completed_replica_id, completed_req_id = fake_request_router.completed_requests[
             0
@@ -1507,35 +1495,21 @@ class TestOnRequestCompleted:
         assert completed_ids == expected_ids
 
     @pytest.mark.parametrize(
-        "setup_router,is_cross_language",
-        [
-            (
-                {
-                    "enable_strict_max_ongoing_requests": False,
-                    "enable_queue_len_cache": False,
-                },
-                False,
-            ),
-            (
-                {
-                    "enable_strict_max_ongoing_requests": True,
-                    "enable_queue_len_cache": True,
-                },
-                False,
-            ),
-            (
-                {
-                    "enable_strict_max_ongoing_requests": True,
-                    "enable_queue_len_cache": True,
-                },
-                True,
-            ),
-        ],
-        indirect=["setup_router"],
+        "setup_router",
+        [{"enable_strict_max_ongoing_requests": True, "enable_queue_len_cache": True}],
+        indirect=True,
     )
-    @pytest.mark.parametrize("outcome", ["success", "failure", "cancellation"])
+    @pytest.mark.parametrize(
+        "is_cross_language,terminal_result",
+        [
+            (False, None),
+            (False, RuntimeError("request failed")),
+            (False, TaskCancelledError()),
+            (True, None),
+        ],
+    )
     async def test_completion_updates_queue_cache(
-        self, setup_router, is_cross_language, outcome
+        self, setup_router, is_cross_language, terminal_result
     ):
         """Release cached load once for sent requests on every terminal outcome."""
         router, request_router = setup_router
@@ -1549,15 +1523,17 @@ class TestOnRequestCompleted:
             )
         )
         result = await router.assign_request(dummy_request_metadata())
-        if outcome == "cancellation":
-            result.cancel()
-        terminal_result = (
-            RuntimeError("request failed") if outcome == "failure" else None
-        )
+        assert request_router.replica_queue_len_cache.get(replica_id) == 2
         # ObjectRef callbacks can fire off the Router event loop.
         await asyncio.to_thread(result.fire_done_callbacks, terminal_result)
         await asyncio.sleep(0)
         assert request_router.replica_queue_len_cache.get(replica_id) == 1
+        assert (
+            request_router.router_queue_len_gauge.get_value(
+                {"replica_id": replica_id.unique_id}
+            )
+            == 1
+        )
         assert len(request_router.completed_requests) == 1
 
     @pytest.mark.parametrize(

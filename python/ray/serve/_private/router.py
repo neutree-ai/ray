@@ -818,26 +818,22 @@ class AsyncioRouter:
             )
             callback_registered = True
 
-            if not with_rejection:
-                result.add_done_callback(
-                    lambda _: self._event_loop.call_soon_threadsafe(
-                        self.request_router.decrement_queue_len_cache,
-                        replica.replica_id,
-                    )
+            if with_rejection:
+                queue_info = await result.get_rejection_response()
+                self.request_router.on_new_queue_len_info(
+                    replica.replica_id, queue_info
                 )
-                return result
-
-            queue_info = await result.get_rejection_response()
-            self.request_router.on_new_queue_len_info(replica.replica_id, queue_info)
-            if queue_info.accepted:
+                if not queue_info.accepted:
+                    return None
                 self.request_router.on_request_routed(pr, replica.replica_id, result)
-                result.add_done_callback(
-                    lambda _: self._event_loop.call_soon_threadsafe(
-                        self.request_router.decrement_queue_len_cache,
-                        replica.replica_id,
-                    )
+
+            result.add_done_callback(
+                lambda _: self._event_loop.call_soon_threadsafe(
+                    self.request_router.decrement_queue_len_cache,
+                    replica.replica_id,
                 )
-                return result
+            )
+            return result
 
         except asyncio.CancelledError:
             # NOTE(edoakes): this is not strictly necessary because there are
