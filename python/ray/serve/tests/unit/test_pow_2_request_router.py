@@ -214,6 +214,144 @@ def fake_pending_request(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "pow_2_router", [{"use_replica_queue_len_cache": True}], indirect=True
+)
+async def test_queue_len_cache_decremented_on_completion(pow_2_router):
+    """Completion frees a cached slot so the next request need not probe."""
+    replica = FakeRunningReplica("replica", max_ongoing_requests=1)
+    replica.set_queue_len_response(0)
+    pow_2_router.update_replicas([replica])
+    await pow_2_router._choose_replica_for_request(fake_pending_request())
+    pow_2_router.on_send_request(replica.replica_id)
+    assert pow_2_router.replica_queue_len_cache.get(replica.replica_id) == 1
+    probes_before = replica.num_get_queue_len_calls
+    pow_2_router.decrement_queue_len_cache(replica.replica_id)
+    assert pow_2_router.replica_queue_len_cache.get(replica.replica_id) == 0
+    await pow_2_router._choose_replica_for_request(fake_pending_request())
+    assert replica.num_get_queue_len_calls == probes_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pow_2_router", [{"use_replica_queue_len_cache": True}], indirect=True
+)
+async def test_queue_len_cache_completion_preserves_expiry_and_zero(pow_2_router):
+    """Completion never resurrects expired cache entries or makes load negative."""
+    replica = FakeRunningReplica("replica")
+    pow_2_router.replica_queue_len_cache.update(replica.replica_id, 0)
+    pow_2_router.decrement_queue_len_cache(replica.replica_id)
+    assert pow_2_router.replica_queue_len_cache.get(replica.replica_id) == 0
+    TIMER.advance(RAY_SERVE_QUEUE_LENGTH_CACHE_TIMEOUT_S + 1)
+    pow_2_router.decrement_queue_len_cache(replica.replica_id)
+    assert pow_2_router.replica_queue_len_cache.get(replica.replica_id) is None
+
+
+@pytest.mark.asyncio
+async def test_cancelling_probe_cancels_inflight_queue_rpc(pow_2_router):
+    """An interrupted probe must not leave a queue RPC waiting for a reply."""
+    replica = FakeRunningReplica("replica")
+    pow_2_router.queue_len_response_deadline_s = 10
+    probe = asyncio.create_task(
+        pow_2_router._probe_queue_lens([replica], backoff_index=0)
+    )
+    try:
+        await async_wait_for_condition(lambda: replica.num_get_queue_len_calls == 1)
+        probe.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await probe
+        assert replica.get_queue_len_was_cancelled
+    finally:
+        replica.set_queue_len_response(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_last_replica_removed_during_selection(pow_2_router, cancel):
+    """Losing the last replica must preserve a live request until it is reassigned."""
+    router = pow_2_router
+    replica = FakeRunningReplica("first")
+    replica.set_queue_len_response(0)
+    router.update_replicas([replica])
+    await async_wait_for_condition(
+        lambda: router.replica_queue_len_cache.get(replica.replica_id) == 0
+    )
+    pending = fake_pending_request()
+
+    async def choose(candidate_replicas, pending_request):
+        assert pending_request is pending
+        if candidate_replicas == [replica]:
+            router.update_replicas([])
+            return [[]]
+        return [candidate_replicas]
+
+    router.choose_replicas = choose
+    choosing = asyncio.create_task(router._choose_replica_for_request(pending))
+    await async_wait_for_condition(
+        lambda: not router.curr_replicas and router.curr_num_routing_tasks == 0,
+        timeout=1,
+        retry_interval_ms=1,
+    )
+    if cancel:
+        choosing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await choosing
+        assert not router._pending_requests_to_route
+        assert router.num_pending_requests == 0
+    else:
+        replacement = FakeRunningReplica("replacement")
+        replacement.set_queue_len_response(0)
+        router.update_replicas([replacement])
+        assert await asyncio.wait_for(choosing, timeout=1) is replacement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pow_2_router", [{"backoff_multiplier": 2, "max_backoff_s": 0.0}], indirect=True
+)
+async def test_cancelled_request_cleans_up_empty_candidate_rounds(pow_2_router):
+    """A custom policy with no candidates must let cancelled requests drain."""
+    replica = FakeRunningReplica("replica")
+    replica.set_queue_len_response(0)
+    pow_2_router.update_replicas([replica])
+    await async_wait_for_condition(
+        lambda: pow_2_router.replica_queue_len_cache.get(replica.replica_id) == 0
+    )
+
+    retried = asyncio.Event()
+    rounds = 0
+
+    async def no_candidates(candidate_replicas, pending_request):
+        nonlocal rounds
+        rounds += 1
+        # An uncapped exponential calculation overflows after 1024 retries.
+        if rounds == 1030:
+            retried.set()
+        pending_request.routing_context.should_backoff = True
+        return [[]]
+
+    pow_2_router.choose_replicas = no_candidates
+    pending = fake_pending_request()
+    choosing = asyncio.create_task(pow_2_router._choose_replica_for_request(pending))
+    try:
+        await asyncio.wait_for(retried.wait(), timeout=3)
+        assert pow_2_router.num_routing_tasks_in_backoff == 1
+        choosing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await choosing
+        await async_wait_for_condition(
+            lambda: pow_2_router.num_pending_requests == 0
+            and pow_2_router.curr_num_routing_tasks == 0
+            and pow_2_router.num_routing_tasks_in_backoff == 0,
+            timeout=1,
+            retry_interval_ms=10,
+        )
+    finally:
+        choosing.cancel()
+        await asyncio.gather(choosing, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "pow_2_router",
     [
         {"prefer_local_node": True, "prefer_local_az": True},

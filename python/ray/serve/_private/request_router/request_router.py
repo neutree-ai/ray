@@ -692,6 +692,22 @@ class RequestRouter(ABC):
             self._replica_queue_len_cache.update(replica_id, new_queue_len)
             self._update_router_queue_len_gauge(replica_id, new_queue_len)
 
+    def decrement_queue_len_cache(self, replica_id: ReplicaID):
+        """Decrement cached load when an accepted request finishes.
+
+        Rejected attempts must not call this: their queue-length feedback
+        already excludes the rejected request. Expired entries stay unknown.
+
+        Args:
+            replica_id: ID of the replica that handled the request.
+        """
+        if self._use_replica_queue_len_cache:
+            current = self._replica_queue_len_cache.get(replica_id)
+            if current is not None:
+                new_queue_len = max(0, current - 1)
+                self._replica_queue_len_cache.update(replica_id, new_queue_len)
+                self._update_router_queue_len_gauge(replica_id, new_queue_len)
+
     def update_replicas(self, replicas: List[RunningReplica]):
         """Update the set of available replicas to be considered for routing.
 
@@ -750,10 +766,9 @@ class RequestRouter(ABC):
         Sends an RPC to each replica to fetch its queue length, with a response deadline
         that increases exponentially in backoff.
 
-        Returns a list of queue lengths in the same order as the replicas passed in.
+        Returns replica and queue length pairs in no particular order.
         Replicas whose RPCs fail or don't respond within the deadline will have a queue
-        length of `None`. Replicas that return a `RayActorError` will be removed from
-        future consideration for requests.
+        length of `None`. Only `ActorDiedError` removes a replica from future rounds.
 
         This method also updates the local cache of replica queue lengths according to
         the responses.
@@ -787,11 +802,16 @@ class RequestRouter(ABC):
             t.replica = r
             get_queue_len_tasks.append(t)
 
-        done, pending = await asyncio.wait(
-            get_queue_len_tasks,
-            timeout=queue_len_response_deadline_s,
-            return_when=asyncio.ALL_COMPLETED,
-        )
+        try:
+            done, pending = await asyncio.wait(
+                get_queue_len_tasks,
+                timeout=queue_len_response_deadline_s,
+            )
+        except asyncio.CancelledError:
+            for task in get_queue_len_tasks:
+                task.cancel()
+            await asyncio.gather(*get_queue_len_tasks, return_exceptions=True)
+            raise
         for t in pending:
             replica = t.replica
             result.append((replica, None))
@@ -974,7 +994,7 @@ class RequestRouter(ABC):
         """
         entered_backoff = False
         try:
-            attempt = 0
+            backoff_s = min(self.initial_backoff_s, self.max_backoff_s)
 
             while True:
                 # If no replicas are available, wait until `update_replicas` is called.
@@ -985,6 +1005,8 @@ class RequestRouter(ABC):
                         extra={"log_to_stderr": False},
                     )
                     self._replicas_updated_event.clear()
+                    # The worker target may have dropped to zero during backoff.
+                    yield []
                     await self._replicas_updated_event.wait()
                     logger.info(
                         f"New replicas are available for {self._deployment_id}, "
@@ -1002,6 +1024,10 @@ class RequestRouter(ABC):
                 for replicas in chosen_replicas:
                     if replicas:
                         yield replicas
+                if not any(chosen_replicas):
+                    # Let the caller clean up cancelled requests even when no
+                    # replica can be selected in this routing round.
+                    yield []
 
                 # We have a slight unintended behavior when enabled locality routing
                 # for both node and AZ. The intention is to try same node first,
@@ -1023,12 +1049,10 @@ class RequestRouter(ABC):
                     )
                 else:
                     # Only backoff after the first retry.
-                    backoff_s = min(
-                        self.initial_backoff_s * self.backoff_multiplier**attempt,
-                        self.max_backoff_s,
-                    )
                     await asyncio.sleep(backoff_s)
-                    attempt += 1
+                    backoff_s = min(
+                        backoff_s * self.backoff_multiplier, self.max_backoff_s
+                    )
         finally:
             if entered_backoff:
                 self.num_routing_tasks_in_backoff -= 1
@@ -1066,6 +1090,12 @@ class RequestRouter(ABC):
                             self._pending_requests_to_fulfill.popleft()
 
                         if len(self._routing_tasks) > self.target_num_routing_tasks:
+                            # Preserve the request metadata for policies that match by ID
+                            # when a replica update causes this worker to exit.
+                            if pending_request and not pending_request.future.done():
+                                self._pending_requests_to_route.appendleft(
+                                    pending_request
+                                )
                             break
 
                         replica = await self._select_from_candidate_replicas(
@@ -1127,8 +1157,7 @@ class RequestRouter(ABC):
     ) -> RunningReplica:
         """Chooses a replica to send the provided request to.
 
-        Upon cancellation (by the caller), the future is cancelled and will be passed
-        over when a replica becomes available.
+        Cancellation removes the request even if there are no routing workers.
         """
         try:
             if not is_retry:
@@ -1158,7 +1187,14 @@ class RequestRouter(ABC):
             replica = await pending_request.future
         except asyncio.CancelledError as e:
             pending_request.future.cancel()
-
+            for queue in (
+                self._pending_requests_to_fulfill,
+                self._pending_requests_to_route,
+            ):
+                for index, queued in enumerate(queue):
+                    if queued is pending_request:
+                        del queue[index]
+                        break
             raise e from None
 
         return replica
